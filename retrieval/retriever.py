@@ -49,16 +49,14 @@ class RetrievalResult:
 # ──────────────────────────────────────────────
 
 class Retriever:
-    """检索编排器 —— 硬化版
+    """检索编排器 —— v4 双空间混合
 
-    新管线（唯一路径）：
+    管线：
       1. Embed: bge-m3 查询向量化
       2. FAISS: 欧氏 ANN 初召 top-K (fetch_k)
-      3. Poincaré: 测地线距离重排候选集
-      4. Source dedup & 截断输出
-
-    不再支持多模式路由（simple/gravity/deep/poincare/explore）。
-    所有旧模式已移除——现在只有一种检索路径。
+      3. Cluster boost: 查询聚类归属 → 同簇候选距离降低
+      4. Dual-Space rerank: 球面子空间(聚类) + 欧氏子空间(语义)
+      5. Source dedup & 截断输出
     """
 
     def __init__(
@@ -68,16 +66,28 @@ class Retriever:
         registry: Optional[Registry] = None,
         sphere_store: Optional[SphereStore] = None,
         poincare_norms: Optional[Dict[int, float]] = None,
+        cluster_boost_alpha: float = 0.3,
     ):
         self.embedder = embedder or Embedder()
         self.faiss = faiss_store or FaissStore()
         self.registry = registry or Registry()
         self.spheres = sphere_store or SphereStore()
         self._faiss_to_norm = poincare_norms or {}
+        self.cluster_boost_alpha = cluster_boost_alpha
+        self._cluster_centroids = None
 
     def attach_poincare_norms(self, norms: Dict[int, float]):
         """关联 faiss_id → poincare_norm 映射（可选）"""
         self._faiss_to_norm = norms
+
+    def attach_cluster_centroids(self, centroids: np.ndarray):
+        """加载聚类质心（30×1024），启用查询感知的聚类 boost"""
+        self._cluster_centroids = centroids
+
+    def load_cluster_centroids(self, path: str):
+        """从 npz 文件加载聚类质心"""
+        data = np.load(path, allow_pickle=True)
+        self._cluster_centroids = data['centroids']
 
     def build_norms_from_spheres(self):
         """从 SphereStore 自动构建范数映射"""
@@ -91,6 +101,16 @@ class Retriever:
                         self._faiss_to_norm[fid] = norm
                     else:
                         self._faiss_to_norm[fid] = 0.5
+
+    def _find_query_cluster(self, query_vector: np.ndarray) -> int:
+        """查询的球面投影 → 最近的聚类质心"""
+        if self._cluster_centroids is None:
+            return -1
+        a_q = query_vector[:256] / (np.linalg.norm(query_vector[:256]) + 1e-8)
+        a_cent = self._cluster_centroids[:, :256]
+        a_cent = a_cent / (np.linalg.norm(a_cent, axis=1, keepdims=True) + 1e-8)
+        chord_dists = 2.0 * (1.0 - np.dot(a_cent, a_q))
+        return int(np.argmin(chord_dists))
 
     # ── 检索主入口 ───────────────────────────
 
@@ -162,19 +182,54 @@ class Retriever:
         valid_vecs_arr = np.stack(valid_vectors, axis=0)
         timings["resolve"] = time.time() - t_resolve
 
-        # ── Step 4: 重排（双空间混合距离 or FAISS 余弦） ──
+        # ── Step 3.5: 查询感知聚类 Boost ──
+        t_boost = time.time()
+        if use_hyperbolic and self._cluster_centroids is not None and self.cluster_boost_alpha > 0:
+            query_cluster = self._find_query_cluster(query_vector)
+            boost_mask = np.zeros(len(valid_sphere_ids), dtype=bool)
+            for i, sid in enumerate(valid_sphere_ids):
+                sphere = self.spheres.get(sid)
+                if sphere and sphere.cluster_id == query_cluster:
+                    boost_mask[i] = True
+            # 被 boost 的球体距离乘 (1 - alpha)，距离更小 → 排名更前
+            boost_factor = 1.0 - self.cluster_boost_alpha
+            timings["cluster_boost"] = time.time() - t_boost
+            logger.debug(f"Cluster boost: query->cluster {query_cluster}, "
+                         f"{boost_mask.sum()}/{len(boost_mask)} candidates boosted")
+        else:
+            boost_mask = np.zeros(len(valid_sphere_ids), dtype=bool)
+            boost_factor = 1.0
+            timings["cluster_boost"] = time.time() - t_boost
+
+        # ── Step 4: 重排（双空间混合距离 + 聚类 boost + 余弦） ──
         t_rerank = time.time()
 
         if use_hyperbolic:
-            # 双空间混合重排：球面子空间（聚类）+ 欧氏子空间（语义）
+            # 双空间混合重排
             reranked = dual_space_rerank(
                 query_vector=query_vector,
                 candidate_vectors=valid_vecs_arr,
                 candidate_ids=valid_ids_arr.tolist(),
-                top_k=None,  # 全量重排，后续截断
+                top_k=None,
             )
             sorted_ids = np.array([sid for sid, _ in reranked], dtype=np.int64)
             sorted_dists = np.array([d for _, d in reranked], dtype=np.float64)
+            
+            # 应用聚类 boost：同簇球体距离缩小
+            if boost_factor < 1.0:
+                # 映射：faiss_id → position in sorted_ids
+                fid_to_pos = {int(fid): i for i, fid in enumerate(sorted_ids)}
+                for i, sid in enumerate(valid_sphere_ids):
+                    if boost_mask[i]:
+                        fid = valid_ids_arr[i]
+                        pos = fid_to_pos.get(int(fid))
+                        if pos is not None:
+                            sorted_dists[pos] *= boost_factor
+                # 重排序
+                reorder = np.argsort(sorted_dists)
+                sorted_ids = sorted_ids[reorder]
+                sorted_dists = sorted_dists[reorder]
+            
             timings["dual_space_rerank"] = time.time() - t_rerank
         else:
             # 纯 FAISS 余弦距离排序（对照组）

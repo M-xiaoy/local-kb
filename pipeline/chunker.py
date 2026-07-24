@@ -134,28 +134,53 @@ def _chunk_by_sections(text: str, sections: List[Dict],
 # Markdown 模式
 # ──────────────────────────────────────────────
 
-def _chunk_markdown(text: str, max_chars: int, overlap: int) -> List[str]:
-    """按 Markdown 标题结构切分"""
+def _chunk_markdown(text: str, max_chars: int, overlap: int,
+                     min_chars: int = 50) -> List[str]:
+    """按 Markdown 标题结构切分，合并过短片段"""
     pattern = r"^(#{1,6}\s+.*)$"
     lines = text.split("\n")
 
-    chunks: List[str] = []
+    # 第一步：按标题切出原始 blocks
+    blocks: List[str] = []
     current: List[str] = []
 
     for line in lines:
         if re.match(pattern, line.strip()):
             if current:
-                chunks.append("\n".join(current))
+                blocks.append("\n".join(current))
             current = [line]
         else:
             current.append(line)
 
     if current:
-        chunks.append("\n".join(current))
+        blocks.append("\n".join(current))
 
-    # 过长的 chunk 降级到 recursive
+    # 第二步：合并短 block（< min_chars）到下一个 block
+    merged = []
+    for block in blocks:
+        block = block.strip()
+        if not block:
+            continue
+
+        if not merged:
+            merged.append(block)
+            continue
+
+        # 当前 block 太短 → 追加到上一个 block
+        if len(block) < min_chars:
+            merged[-1] += "\n" + block
+            continue
+
+        # 上一个 block 太短 → 合并到当前 block
+        if len(merged[-1]) < min_chars:
+            merged[-1] = merged[-1] + "\n" + block
+            continue
+
+        merged.append(block)
+
+    # 第三步：过长的 chunk 降级到 recursive
     final = []
-    for chunk in chunks:
+    for chunk in merged:
         if len(chunk) <= max_chars:
             final.append(chunk)
         else:
