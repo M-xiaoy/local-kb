@@ -14,8 +14,15 @@ rebuild.py — 统一重建引擎
 
 import asyncio
 import logging
+import os
 import time
 import traceback
+
+# 沙箱/受限环境下物理核探测失败（loky "physical cores < 1"），会在
+# radius_derive / FieldDetector 等调用 joblib 并行时崩溃 → 上传后 rebuild 502。
+# 在导入任何依赖 joblib/psutil 的模块之前，强制锁定到串行，规避核数探测。
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", "1")
+os.environ.setdefault("JOBLIB_MULTIPROCESSING", "0")
 
 import numpy as np
 
@@ -163,14 +170,15 @@ async def _rebuild_cluster(state, timings, t0):
         logger.info(
             f"RadiusDeriver v3: updated norms for {len(norms)} spheres"
         )
-    except Exception:
-        # 降级：用旧的 mass 推导
-        mass_map = {s.id: s.mass for s in active_spheres}
-        _old_derive(state.sphere_store, mass_map)
-        logger.info(f"NormDeriver (fallback): updated norms for {len(mass_map)} spheres")
     except Exception as e:
-        logger.warning(f"Norm derivation failed (non-critical): {e}")
-        logger.warning(traceback.format_exc())
+        # 降级：用旧的 mass 推导；_old_derive 自身异常也要兜住，避免 502
+        try:
+            mass_map = {s.id: s.mass for s in active_spheres}
+            _old_derive(state.sphere_store, mass_map)
+            logger.info(f"NormDeriver (fallback): updated norms for {len(mass_map)} spheres")
+        except Exception as e2:
+            logger.warning(f"Norm derivation failed (non-critical): {e}; fallback: {e2}")
+            logger.warning(traceback.format_exc())
         timings["norm_derive"] = time.time() - t7
 
     # ── 10. 层级重建 ────────────────────────────

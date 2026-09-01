@@ -81,6 +81,9 @@ class Sphere:
     # ---- v4 双曲空间 ----
     poincare_norm: float = 0.5  # Poincaré Ball 范数 [0, 1)，覆盖率越高→越靠近球心
     poincare_norm_source: str = "default"  # "default" | "community" | "explicit"
+    # ---- v5 概念层级（Phase 2 关系层） ----
+    concept: str = ""          # 概念层标签（如 "健康状态/身体不适"），由 ConceptLabeler 写入
+    cluster_concept: str = ""  # 冗余字段，兼容旧加载逻辑
 
     def __post_init__(self):
         # 确保 effective_mass 与 mass+diversity 一致
@@ -333,6 +336,7 @@ class SphereStore:
             "doc_terms": sphere.doc_terms,
             "poincare_norm": sphere.poincare_norm,
             "poincare_norm_source": sphere.poincare_norm_source,
+            "concept": getattr(sphere, "concept", ""),
         }
 
     @staticmethod
@@ -358,6 +362,7 @@ class SphereStore:
             doc_terms=d.get("doc_terms", []),
             poincare_norm=d.get("poincare_norm", 0.5),
             poincare_norm_source=d.get("poincare_norm_source", "default"),
+            concept=d.get("concept", ""),
         )
 
 

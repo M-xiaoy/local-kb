@@ -118,9 +118,9 @@ class Retriever:
         self,
         query: str,
         top_k: int = 10,
-        fetch_k: int = 50,
+        fetch_k: int = 100,
         exclude_ids: Optional[List[str]] = None,
-        max_source_count: int = 3,
+        max_source_count: int = 1,
         use_hyperbolic: bool = True,
     ) -> RetrievalResult:
         """执行一次检索
@@ -128,9 +128,9 @@ class Retriever:
         Args:
             query: 用户查询文本
             top_k: 最终返回数量
-            fetch_k: FAISS 粗搜数量（默认 50，别改）
+            fetch_k: FAISS 粗搜数量（默认 100，大池子保证去重后仍有足够候选项）
             exclude_ids: 排除的球体 ID 列表
-            max_source_count: 同源文件最大允许块数
+            max_source_count: 同源文件最大允许块数（默认 1 = 极致去重，每个文件最多一条）
             use_hyperbolic: 是否使用 Poincaré 测地线距离重排（False = 纯 FAISS 余弦排序）
 
         Returns:

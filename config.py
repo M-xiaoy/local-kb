@@ -70,6 +70,7 @@ class ChunkerConfig:
         "会话记录": {"mode": "section", "max_chars": 1500, "overlap": 200},
         "技术笔记": {"mode": "markdown", "max_chars": 2500, "overlap": 200},
         "会话记录_重写": {"mode": "section", "max_chars": 1500, "overlap": 200},
+        "记忆笔记": {"mode": "markdown", "max_chars": 2000, "overlap": 200},
         "学术论文": {"mode": "causal_density", "max_chars": 2000, "overlap": 200},
     })
 

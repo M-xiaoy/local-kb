@@ -32,6 +32,8 @@ Registry 负责在这两种 ID 格式之间做透明转换。
 
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -138,7 +140,14 @@ class Registry:
     # ── 持久化 ───────────────────────────────
 
     def save(self, path: Optional[str] = None) -> str:
-        """保存到 JSON"""
+        """保存到 JSON — 原子写入 + fsync + .bak 备份
+
+        使用 tempfile + os.replace 保证写入原子性，
+        防止系统崩溃/写入中断导致文件损坏。
+        写入前自动备份旧文件为 .bak。
+        """
+        import shutil as _shutil
+
         save_path = Path(path) if path else self._path
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -150,23 +159,75 @@ class Registry:
                 for fid, sid in sorted(self._f2s.items())
             ],
         }
-        with open(save_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+
+        # 备份旧文件 → .bak
+        if save_path.exists():
+            bak_path = save_path.with_suffix(".json.bak")
+            _shutil.copy2(str(save_path), str(bak_path))
+
+        # 原子写入：临时文件 + fsync + os.replace
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(save_path.parent),
+            prefix=".registry_tmp_",
+            suffix=".json"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(fd)
+            os.replace(tmp_path, str(save_path))
+        except Exception:
+            # 清理临时文件
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
         self._dirty = False
         logger.info(f"Saved {self.count} mappings to {save_path}")
         return str(save_path)
 
     def load(self, path: Optional[str] = None) -> int:
-        """从 JSON 加载"""
+        """从 JSON 加载 — 支持 .bak 降级
+
+        主文件损坏时自动尝试 .bak 备份。
+        如果 .bak 可用，自动修复主文件（走重建流程标记）。
+        """
+        import shutil as _shutil
+
         load_path = Path(path) if path else self._path
 
         if not load_path.exists():
             logger.info(f"No registry at {load_path}, starting fresh")
             return 0
 
-        with open(load_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        # 尝试主文件，失败则降级到 .bak
+        for attempt_path, label in [(load_path, "primary"), (load_path.with_suffix(".json.bak"), "bak")]:
+            if not attempt_path.exists():
+                if label == "bak":
+                    raise FileNotFoundError(
+                        f"Registry corrupted at {load_path} and no .bak fallback"
+                    )
+                continue
+            try:
+                with open(attempt_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                break  # 成功
+            except (json.JSONDecodeError, OSError) as e:
+                if label == "primary" and load_path.with_suffix(".json.bak").exists():
+                    logger.warning(
+                        f"Registry corrupted at {load_path} ({e}), "
+                        f"falling back to .bak"
+                    )
+                    # 标记损坏文件
+                    corrupted_path = load_path.with_suffix(".json.corrupted")
+                    _shutil.move(str(load_path), str(corrupted_path))
+                    logger.info(f"Renamed corrupted file to {corrupted_path}")
+                    continue
+                elif label == "bak":
+                    raise  # .bak 也坏了，真没救了
 
         version = data.get("version", 0)
         if version > REGISTRY_VERSION:
@@ -182,7 +243,8 @@ class Registry:
             self._s2f[sid] = fid
 
         self._dirty = False
-        logger.info(f"Loaded {self.count} mappings from {load_path}")
+        source_label = "bak" if attempt_path != load_path else "primary"
+        logger.info(f"Loaded {self.count} mappings from {load_path} ({source_label})")
         return self.count
 
     # ── 校验 ──────────────────────────────────

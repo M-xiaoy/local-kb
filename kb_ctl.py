@@ -17,6 +17,13 @@ import sys
 import time
 from pathlib import Path
 
+# 强制 UTF-8 输出，避免在 Windows GBK 控制台下因非 ASCII 字符（含 emoji）崩溃
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 HOST = "0.0.0.0"
 PORT = 8765
 API_ROOT = Path(__file__).parent  # local-kb 目录
@@ -103,6 +110,57 @@ def kill_pid(pid: int) -> bool:
         return False
 
 
+def fuser_kill_port(port: int):
+    """暴力清场 — 找到所有占用指定端口的进程并杀死
+
+    使用 netstat 而非 fuser（Windows 无 fuser）。
+    确保端口上没有任何存活进程，不依赖 PID 文件或进程名。
+    这是最后一道防线，在 start/stop 时运行。
+    """
+    import subprocess as sp
+    try:
+        # netstat -ano: 显示所有连接 + PID
+        # 用通用编码 + errors=replace 避免 Windows 中文环境解码失败
+        result = sp.run(
+            ["netstat", "-ano"],
+            capture_output=True, timeout=5
+        )
+        raw = result.stdout.decode("utf-8", errors="replace")
+        lines = raw.split("\n")
+        pids_on_port = set()
+        for line in lines:
+            if f":{port}" in line and ("LISTENING" in line or "ESTABLISHED" in line or "TIME_WAIT" in line or "CLOSE_WAIT" in line):
+                parts = line.strip().split()
+                if parts:
+                    try:
+                        pid = int(parts[-1])
+                        if pid != 0:
+                            pids_on_port.add(pid)
+                    except (ValueError, IndexError):
+                        pass
+
+        if not pids_on_port:
+            return
+
+        print(f"  端口 {port} 被以下进程占用: {pids_on_port}")
+        for pid in sorted(pids_on_port):
+            kill_pid(pid)
+
+        # 确认端口已释放
+        time.sleep(0.5)
+        if is_port_in_use(port):
+            # 二次清扫：有些进程可能刚启动
+            print(f"  [!] 端口 {port} 仍有进程残留，二次清扫...")
+            fuser_kill_port(port)
+    except FileNotFoundError:
+        # netstat 不在 PATH 上（极端情况），保底走 psutil
+        print(f"  [!] netstat 不可用，改用 psutil 清扫端口 {port}")
+        import psutil
+        for conn in psutil.net_connections():
+            if conn.laddr.port == port and conn.pid:
+                kill_pid(conn.pid)
+
+
 # ──────────────────────────────────────────────
 # 命令实现
 # ──────────────────────────────────────────────
@@ -119,12 +177,12 @@ def cmd_status():
         )
         s = json.loads(resp.read())
         print(f"  ─────────────────────")
-        print(f"  服务状态: ✅ 正常运行")
+        print(f"  服务状态: [OK] 正常运行")
         print(f"  活跃球体: {s['active_spheres']}")
         print(f"  FAISS 向量: {s['faiss_vectors']}")
         print(f"  场域: {', '.join(s['fields']) or '无'}")
     else:
-        print(f"  服务状态: {'❌ 端口占用但无响应' if is_port_in_use(PORT) else '⏹️ 未启动'}")
+        print(f"  服务状态: {'[NG] 端口占用但无响应' if is_port_in_use(PORT) else '[STOP] 未启动'}")
 
 
 def cmd_stop():
@@ -143,16 +201,23 @@ def cmd_stop():
         print(f"  清理残留进程: PID={p}")
         kill_pid(p)
 
+    # 3. 暴力清场 — 不放过任何占端口的神秘进程
+    fuser_kill_port(PORT)
+
     print(f"  已停止")
 
 
 def cmd_start():
+    # 第一步：暴力清场（即使有幽灵进程也不放过）
+    fuser_kill_port(PORT)
+    time.sleep(0.5)
+
     if is_server_healthy():
         print(f"  服务已在运行 (端口 {PORT})，跳过启动")
         cmd_status()
         return
 
-    # 如果端口被占但服务不健康 → 清理
+    # 如果端口被占但服务不健康 → 再清理一次
     if is_port_in_use(PORT):
         print(f"  端口 {PORT} 被占用但服务无响应，正在清理...")
         cmd_stop()
@@ -178,7 +243,7 @@ def cmd_start():
     # 等待服务就绪（最多 30 秒）
     for i in range(30):
         if is_server_healthy():
-            print(f"  ✅ 服务已就绪 (PID={proc.pid})")
+            print(f"  [OK] 服务已就绪 (PID={proc.pid})")
             # 打印启动日志最后几行
             try:
                 tail = open(LOG_FILE, encoding="utf-8", errors="replace").read().strip().split("\n")[-5:]
@@ -190,7 +255,7 @@ def cmd_start():
             return
         time.sleep(1)
 
-    print(f"  ⚠️ 服务启动超时，请检查日志: {LOG_FILE}")
+    print(f"  [NG] 服务启动超时，请检查日志: {LOG_FILE}")
 
 
 def cmd_restart():

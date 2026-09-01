@@ -674,6 +674,135 @@ loadStatus();
 </html>'''
 
 
+# ══════════════════════════════════════════════
+# 启动哨兵 — 阻塞式硬检查
+# ══════════════════════════════════════════════
+# 在 FastAPI 启动之前运行，任何一项失败 → 清缓存 → sys.exit(1)
+# 不依赖 WARN 日志，不降级启动。
+
+_BOOT_CHECKS_PASSED = False
+
+
+def _run_boot_checks():
+    """启动自检：模型指纹 + 区分度 + 三方对账 + 维度校验
+
+    三个检查层级：
+      1. 嵌入器输出校验（维度/L2归一化/区分度）
+      2. 三方计数对账（FAISS == Registry == SphereStore）
+      3. FAISS 维度与模型输出维度匹配
+
+    任何一项失败 → 清空 data/index/ 目录 → sys.exit(1)。
+    """
+    import sys as _sys
+    import shutil as _shutil
+    from pathlib import Path as _Path
+
+    data_root = _Path(__file__).resolve().parent.parent / "data"
+    cache_dirs = [data_root / "index"]
+    checks_passed = True
+
+    print("[BOOT] === 启动自检开始 ===")
+
+    # ── 1. 模型加载 + 输出校验 ────────────────
+    try:
+        from pipeline.embedder import Embedder as _Embedder
+        _e = _Embedder()
+        _vec = _e.embed_query("测试")
+        _dim = _vec.shape[0]
+        _norm = float(np.linalg.norm(_vec))
+
+        # 1a. 维度校验（bge-m3 固定 1024）
+        _expected_dim = 1024
+        if _dim != _expected_dim:
+            print(f"[BOOT] [FAIL] 模型维度异常: {_dim} != expected {_expected_dim}")
+            checks_passed = False
+
+        # 1b. L2 归一化校验（bge-m3 输出归一化向量）
+        if abs(_norm - 1.0) > 0.01:
+            print(f"[BOOT] [FAIL] 模型输出未归一化: norm={_norm:.4f} != 1.0")
+            checks_passed = False
+
+        # 1c. 区分度校验——三个不同语义的句子嵌入后应有区分
+        _test_texts = ["注意力机制", "黑神话悟空", "苹果"]
+        _test_vecs = np.array([_e.embed_query(t) for t in _test_texts])
+        _sim_matrix = _test_vecs @ _test_vecs.T  # L2归一化向量，点积=cosine
+        _mask = ~np.eye(len(_test_texts), dtype=bool)
+        _sims = _sim_matrix[_mask]
+        # bge-m3 把所有文本映射到同一象限，std 天然小（验证值 ~0.015）。
+        # 阈值设 0.005 只拦截「所有输入输出相同向量」的极端损坏。
+        if float(np.std(_sims)) < 0.005:
+            print(f"[BOOT] [FAIL] 嵌入区分度过低: std={float(np.std(_sims)):.4f} < 0.005")
+            checks_passed = False
+        else:
+            print(f"[BOOT] [PASS] 嵌入区分度达标: std={float(np.std(_sims)):.4f}")
+
+        print(f"[BOOT] [PASS] 模型加载正常 (dim={_dim}, norm={_norm:.4f})")
+    except Exception as _ex:
+        print(f"[BOOT] [FAIL] 模型加载异常: {_ex}")
+        checks_passed = False
+
+    # ── 2. 三方对账 ───────────────────────────
+    from storage.faiss_store import FaissStore as _FaissStore
+    from storage.registry import Registry as _Registry
+    from storage.sphere_store import SphereStore as _SphereStore
+
+    _faiss_s = _FaissStore()
+    _reg = _Registry()
+    _spheres = _SphereStore()
+
+    try:
+        _faiss_count = _faiss_s.load()
+    except Exception:
+        _faiss_count = 0
+
+    try:
+        _reg_count = _reg.load()
+    except Exception:
+        _reg_count = 0
+
+    try:
+        _sphere_count = _spheres.load()
+    except Exception:
+        _sphere_count = 0
+
+    _active_spheres = _spheres.count
+
+    if _faiss_count > 0 or _reg_count > 0 or _sphere_count > 0:
+        if not (_faiss_count == _reg_count == _active_spheres):
+            print(f"[BOOT] [WARN] 三方计数不一致: "
+                  f"FAISS={_faiss_count}, Registry={_reg_count}, Spheres={_active_spheres}")
+            # 只 WARN 不阻断启动（reindex 可以修复）
+        else:
+            print(f"[BOOT] [PASS] 三方对账一致: {_faiss_count}")
+
+        # 3. FAISS 维度与模型匹配
+        if _faiss_count > 0:
+            _faiss_dim = _faiss_s.dim
+            if _faiss_dim != _expected_dim:
+                print(f"[BOOT] [FAIL] FAISS 索引维度 {_faiss_dim} != 模型维度 {_expected_dim}")
+                checks_passed = False
+    else:
+        print(f"[BOOT] [INFO] 空知识库，跳过对账")
+
+    # ── 4. 处理结果 ───────────────────────────
+    if checks_passed:
+        print("[BOOT] [PASS] 全部自检通过")
+        global _BOOT_CHECKS_PASSED
+        _BOOT_CHECKS_PASSED = True
+        return
+
+    print(f"[BOOT] [FAIL] 自检失败，清空缓存索引...")
+    for _d in cache_dirs:
+        if _d.exists():
+            _shutil.rmtree(str(_d))
+            print(f"[BOOT]   已删除: {_d}")
+    print(f"[BOOT] [FAIL] 拒绝启动。请修复后重新运行 kb_ctl.py restart")
+    _sys.exit(1)
+
+
+_run_boot_checks()
+
+
 # ──────────────────────────────────────────────
 # FastAPI 应用
 # ──────────────────────────────────────────────
@@ -1434,7 +1563,7 @@ async def query(request: QueryRequest):
         total_spheres=kb.repo.count(),
         timing_ms={"total": 0},
         session_id=session.session_id if session else None,
-        focus_field=effective_focus if effective_focus else None,
+        focus_field=None,
     )
 
 

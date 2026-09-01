@@ -38,6 +38,9 @@ ALLOW_EXTS = {'.md', '.txt', '.pdf', '.docx', '.json'}
 # source_type detection
 def detect_source_type(filename: str, text: str) -> str:
     name_lower = filename.lower()
+    # 记忆笔记：以 记忆_ 前缀的文件（已蒸馏的会话精华）
+    if filename.startswith("记忆_"):
+        return "记忆笔记"
     if any(kw in text[:500] for kw in ['会话记录', 'TOOL', 'ASSISTANT']):
         return "会话记录"
     if any(kw in text[:500] for kw in ['论文', 'abstract', 'introduction', 'related work']):
@@ -168,6 +171,7 @@ def main():
 
     faiss_store.build(vec_array, ids_array)
     faiss_store.save(str(tmp_dir / "faiss.index"))
+    registry.save()
 
     # Save vector cache
     cache_path = Path(paths.faiss_cache)

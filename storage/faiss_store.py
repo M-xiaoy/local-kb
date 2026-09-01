@@ -266,6 +266,7 @@ class FaissStore:
 
         Raises:
             FileNotFoundError: 文件不存在
+            ValueError: 索引维度与配置不匹配
         """
         load_path = Path(path) if path else Path(cfg_paths.faiss_index)
 
@@ -275,7 +276,17 @@ class FaissStore:
 
         self._index = faiss.read_index(str(load_path))
         self.load_cache()
-        logger.info(f"Loaded FAISS index from {load_path} ({self.count} vectors)")
+
+        # 维度校验
+        index_dim = self._index.d
+        if index_dim != self.dim:
+            logger.warning(
+                f"FAISS index dimension {index_dim} != configured {self.dim}. "
+                "This will cause search failures if model dimension changed."
+            )
+            # 不阻断 load，但留下告警
+
+        logger.info(f"Loaded FAISS index from {load_path} ({self.count} vectors, dim={index_dim})")
         return self.count
 
     # ── 内部方法 ─────────────────────────────
