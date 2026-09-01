@@ -16,7 +16,7 @@ embedder.py — 向量嵌入器（v3 硬化版）
     q    = embedder.embed_query("用户问题")
 """
 
-import hashlib, logging, os, time
+import hashlib, logging, os, threading, time
 from functools import lru_cache
 from typing import List, Optional
 
@@ -33,48 +33,59 @@ logger = logging.getLogger(__name__)
 _MODEL = None
 _TOKENIZER = None
 _LOADED = False
+_LOAD_LOCK = threading.Lock()
 
 
 def _get_model():
-    """获取全局模型单例（首次调用时加载）"""
+    """获取全局模型单例（首次调用时加载，线程安全）
+
+    冷启动加锁：transformers 5.x 的 lazy import 不是线程安全的，
+    并发首次加载会拿到部分初始化的模块（cannot import AutoConfig）。
+    同一时刻只允许一个线程进入加载流程，其余等待。
+    """
     global _MODEL, _TOKENIZER, _LOADED
     if _LOADED:
         return _MODEL, _TOKENIZER
 
-    t0 = time.time()
-    logger.info("Loading bge-m3 model (cold start)...")
-    import warnings
-    warnings.filterwarnings('ignore')
+    with _LOAD_LOCK:
+        # 双检锁：等待者不再重复加载
+        if _LOADED:
+            return _MODEL, _TOKENIZER
 
-    from transformers import AutoConfig, AutoModel, AutoTokenizer
+        t0 = time.time()
+        logger.info("Loading bge-m3 model (cold start)...")
+        import warnings
+        warnings.filterwarnings('ignore')
 
-    # 查找本地缓存路径
-    cache_root = os.path.expanduser("~/.cache/huggingface/hub/models--BAAI--bge-m3/snapshots")
-    if os.path.isdir(cache_root):
-        snapshots = [d for d in os.listdir(cache_root)
-                     if os.path.isdir(os.path.join(cache_root, d))]
-        if snapshots:
-            model_path = os.path.join(cache_root, snapshots[0])
-            logger.info(f"Loading model from local cache: {model_path}")
+        from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+        # 查找本地缓存路径
+        cache_root = os.path.expanduser("~/.cache/huggingface/hub/models--BAAI--bge-m3/snapshots")
+        if os.path.isdir(cache_root):
+            snapshots = [d for d in os.listdir(cache_root)
+                         if os.path.isdir(os.path.join(cache_root, d))]
+            if snapshots:
+                model_path = os.path.join(cache_root, snapshots[0])
+                logger.info(f"Loading model from local cache: {model_path}")
+            else:
+                model_path = "BAAI/bge-m3"
+                logger.info("No local cache found, will try to download")
         else:
             model_path = "BAAI/bge-m3"
-            logger.info("No local cache found, will try to download")
-    else:
-        model_path = "BAAI/bge-m3"
-        logger.info("Cache directory not found, will try to download")
+            logger.info("Cache directory not found, will try to download")
 
-    _TOKENIZER = AutoTokenizer.from_pretrained(model_path)
-    config = AutoConfig.from_pretrained(model_path)
-    _MODEL = AutoModel.from_pretrained(model_path, config=config)
-    _MODEL.eval()
+        _TOKENIZER = AutoTokenizer.from_pretrained(model_path)
+        config = AutoConfig.from_pretrained(model_path)
+        _MODEL = AutoModel.from_pretrained(model_path, config=config)
+        _MODEL.eval()
 
-    if torch.cuda.is_available():
-        _MODEL = _MODEL.cuda()
-        logger.info("bge-m3 loaded on GPU")
+        if torch.cuda.is_available():
+            _MODEL = _MODEL.cuda()
+            logger.info("bge-m3 loaded on GPU")
 
-    _LOADED = True
-    logger.info(f"bge-m3 loaded in {time.time()-t0:.1f}s (dim={config.hidden_size})")
-    return _MODEL, _TOKENIZER
+        _LOADED = True
+        logger.info(f"bge-m3 loaded in {time.time()-t0:.1f}s (dim={config.hidden_size})")
+        return _MODEL, _TOKENIZER
 
 
 # ── 嵌入核心 ──
