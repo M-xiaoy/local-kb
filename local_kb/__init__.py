@@ -70,6 +70,13 @@ class KBClient:
         registry = Registry()
         sphere_store = SphereStore()
 
+        # 与 api/main.py 启动一致：从磁盘加载已有库
+        for store in (faiss_store, registry, sphere_store):
+            try:
+                store.load()
+            except Exception as e:
+                logger.warning("KBClient load %s failed: %s", type(store).__name__, e)
+
         retriever = Retriever(
             embedder=embedder,
             faiss_store=faiss_store,
