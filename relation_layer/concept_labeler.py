@@ -38,6 +38,12 @@ from config import ollama as cfg_ollama
 from config import clustering as cfg_clustering
 
 from core.hyperbolic.radius_deriver import RadiusDeriver
+
+# 垂直领域关键词表（知微场景：健康/记忆）——模块级，供实体→概念映射查表
+DOMAIN_TERMS = [
+    "运动", "血糖", "膝盖", "身体", "健康", "隐瞒", "没事",
+    "睡眠", "饮食", "药物", "锻炼", "心情", "记忆", "复盘",
+]
 from retrieval.poincare_search import to_poincare_ball, poincare_distance
 
 logger = logging.getLogger(__name__)
@@ -205,7 +211,10 @@ class ConceptLabeler:
                 sphere.concept = concept
                 sphere.cluster_concept = concept
         sphere_store.save()
-        self._save_mapping({c.cluster_id: c.concept for c in cluster_concepts})
+        self._save_mapping(
+            {c.cluster_id: c.concept for c in cluster_concepts},
+            cluster_concepts=cluster_concepts,
+        )
         timings["writeback"] = time.time() - t4
 
         timings["total"] = time.time() - t0
@@ -351,11 +360,6 @@ class ConceptLabeler:
 
     def _keyword_label(self, texts: List[str]) -> Optional[str]:
         """基于簇内样本高频关键词的简单标签（Ollama 不可用时的降级）"""
-        # 垂直领域关键词表（知微场景：健康/记忆）
-        DOMAIN_TERMS = [
-            "运动", "血糖", "膝盖", "身体", "健康", "隐瞒", "没事",
-            "睡眠", "饮食", "药物", "锻炼", "心情", "记忆", "复盘",
-        ]
         joined = "".join(texts)
         hits = [t for t in DOMAIN_TERMS if t in joined]
         if hits:
@@ -371,22 +375,38 @@ class ConceptLabeler:
 
     # ── 持久化 ──────────────────────────────
 
-    def _save_mapping(self, labels: Dict[int, str]):
-        """保存簇→概念标签映射"""
+    def _save_mapping(self, labels: Dict[int, str],
+                      cluster_concepts: Optional[list] = None):
+        """保存簇→概念标签映射（含代表领域词，供知微概念化层查表）。
+
+        terms: 每个概念的代表文本中命中的领域关键词——
+        这是「实体词 → 概念标签」的桥：用户说「膝盖」，
+        知微 ConceptMapper 查 terms 命中「健康状态/身体不适」。
+        """
         path = Path(cfg_paths.clusters_dir if hasattr(cfg_paths, "clusters_dir")
                     else str(Path(cfg_paths.spheres_data).parent.parent / "clusters"))
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
         mapping_path = path / CONCEPT_MAPPING_FILE
+
+        terms_map: Dict[str, list[str]] = {}
+        if cluster_concepts:
+            for c in cluster_concepts:
+                rep_text = (getattr(c, "representative_text", "") or "")
+                hits = [t for t in DOMAIN_TERMS if t in rep_text]
+                if hits:
+                    terms_map[str(c.cluster_id)] = hits
+
         data = {
-            "version": 1,
+            "version": 2,
             "labels": {str(k): v for k, v in labels.items()},
+            "terms": terms_map,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "model": self.label_model,
         }
         with open(mapping_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        logger.info(f"Saved concept labels → {mapping_path}")
+        logger.info(f"Saved concept labels → {mapping_path} ({len(terms_map)} with terms)")
 
     def load_mapping(self) -> Dict[int, str]:
         """加载已保存的簇→概念标签映射"""
