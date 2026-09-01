@@ -55,6 +55,12 @@ _HIERARCHY_NORM = {1: 0.15, 2: 0.50, 3: 0.80}
 _NORM_MIN = 0.05
 _NORM_MAX = 0.90
 
+# 自适应拉伸目标区间(数据塌缩/溢出时使用)
+_ADAPT_MIN = 0.10
+_ADAPT_MAX = 0.85
+# 分布健康判据:跨度在此区间内不干预
+_HEALTHY_SPAN = (0.30, 0.80)
+
 
 class RadiusDeriver:
     """Poincaré 范数推导器（v3，多信号融合）"""
@@ -84,6 +90,7 @@ class RadiusDeriver:
         d_signal = self._batch_density_signal(sphere_ids)
 
         norms = self._fuse(h_signal, u_signal, d_signal, sphere_ids)
+        norms = self._adaptive_normalize(norms)
 
         logger.info(
             f"RadiusDeriver: derived {len(norms)} norms "
@@ -116,6 +123,7 @@ class RadiusDeriver:
         d_signal = self._batch_density_signal(sphere_ids)
 
         norms = self._fuse(h_signal, u_signal, d_signal, sphere_ids)
+        norms = self._adaptive_normalize(norms)
 
         logger.debug(
             f"RadiusDeriver.derive_batch: {len(norms)} spheres "
@@ -214,6 +222,42 @@ class RadiusDeriver:
 
         return signal
 
+    # ── 自适应归一化 ────────────────────────
+
+    def _adaptive_normalize(
+        self, norms: Dict[str, float]
+    ) -> Dict[str, float]:
+        """自适应范数归一化：分位数拉伸，保留相对层级序
+
+        数据量增长时范数分布会塌缩（全挤球心，跨度 < 0.30）或
+        溢出（全贴球面，跨度 > 0.80），区分度丢失。
+        仅在不健康时把 [1%, 99%] 分位数单调映射到 [_ADAPT_MIN, _ADAPT_MAX]，
+        单调映射保持 level 序（抽象<具体）不变。
+        """
+        vals = np.array(list(norms.values()), dtype=np.float64)
+        if len(vals) < 2:
+            return norms
+        span = float(vals.max() - vals.min())
+        lo_h, hi_h = _HEALTHY_SPAN
+        if lo_h <= span <= hi_h:
+            return norms  # 分布健康，不干预
+
+        lo, hi = float(np.percentile(vals, 1)), float(np.percentile(vals, 99))
+        if hi - lo < 1e-9:
+            return norms
+
+        span_t = _ADAPT_MAX - _ADAPT_MIN
+
+        def scale(v: float) -> float:
+            t = (v - lo) / (hi - lo)
+            t = max(0.0, min(1.0, t))
+            return _ADAPT_MIN + t * span_t
+
+        return {
+            sid: float(round(scale(v), 6))
+            for sid, v in norms.items()
+        }
+
     # ── 信号融合 ─────────────────────────────
 
     def _fuse(
@@ -245,7 +289,7 @@ class RadiusDeriver:
 
             fused = w_h * h + w_u * u + w_d * d
             fused = max(_NORM_MIN, min(_NORM_MAX, fused))
-            norms[sid] = float(round(fused, 4))
+            norms[sid] = float(round(fused, 6))
 
         return norms
 
