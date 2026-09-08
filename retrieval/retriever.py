@@ -26,6 +26,7 @@ from storage.faiss_store import FaissStore
 from storage.registry import Registry
 from storage.sphere_store import SphereStore, Sphere
 from retrieval.dual_space_rerank import dual_space_rerank
+from retrieval.poincare_rerank import rerank as poincare_rerank_fn
 
 logger = logging.getLogger(__name__)
 
@@ -201,11 +202,47 @@ class Retriever:
             boost_factor = 1.0
             timings["cluster_boost"] = time.time() - t_boost
 
-        # ── Step 4: 重排（双空间混合距离 + 聚类 boost + 余弦） ──
+        # ── Step 4: 重排（use_hyperbolic=True = Poincaré 测地线重排 / False = 余弦） ──
         t_rerank = time.time()
 
-        if use_hyperbolic:
-            # 双空间混合重排
+        if use_hyperbolic and valid_ids_arr.size > 0:
+            # 真实 Poincaré 双曲测地线距离重排（2026-09-09 接线修复）
+            # 向量需 L2 归一化作为"方向"，范数来自 faiss_id→poincare_norm 映射（编码层级/抽象度）
+            vn = np.linalg.norm(valid_vecs_arr, axis=1, keepdims=True)
+            vn[vn == 0] = 1.0
+            normed_vecs = valid_vecs_arr / vn
+            qn = float(np.linalg.norm(query_vector))
+            q_vec = query_vector / qn if qn > 0 else query_vector
+            norms_map = self._faiss_to_norm or {}
+            fid_norm = {int(fid): norms_map.get(int(fid), 0.5)
+                        for fid in valid_ids_arr}
+            hyp_ids, hyp_dists = poincare_rerank_fn(
+                query_vector=q_vec.astype(np.float64),
+                candidate_ids=valid_ids_arr.astype(np.int64),
+                candidate_vectors=normed_vecs.astype(np.float64),
+                faiss_to_norm=fid_norm,
+                query_norm=0.5,
+                top_k=None,
+            )
+            sorted_ids = hyp_ids
+            sorted_dists = hyp_dists.astype(np.float64)
+
+            # 应用聚类 boost：同簇球体距离缩小（与 dual_space 分支行为一致）
+            if boost_factor < 1.0:
+                fid_to_pos = {int(fid): i for i, fid in enumerate(sorted_ids)}
+                for i, sid in enumerate(valid_sphere_ids):
+                    if boost_mask[i]:
+                        fid = valid_ids_arr[i]
+                        pos = fid_to_pos.get(int(fid))
+                        if pos is not None:
+                            sorted_dists[pos] *= boost_factor
+                reorder = np.argsort(sorted_dists)
+                sorted_ids = sorted_ids[reorder]
+                sorted_dists = sorted_dists[reorder]
+
+            timings["poincare_rerank"] = time.time() - t_rerank
+        elif use_hyperbolic:
+            # 双空间混合重排（退化路径：候选为空时）
             reranked = dual_space_rerank(
                 query_vector=query_vector,
                 candidate_vectors=valid_vecs_arr,
@@ -214,22 +251,6 @@ class Retriever:
             )
             sorted_ids = np.array([sid for sid, _ in reranked], dtype=np.int64)
             sorted_dists = np.array([d for _, d in reranked], dtype=np.float64)
-            
-            # 应用聚类 boost：同簇球体距离缩小
-            if boost_factor < 1.0:
-                # 映射：faiss_id → position in sorted_ids
-                fid_to_pos = {int(fid): i for i, fid in enumerate(sorted_ids)}
-                for i, sid in enumerate(valid_sphere_ids):
-                    if boost_mask[i]:
-                        fid = valid_ids_arr[i]
-                        pos = fid_to_pos.get(int(fid))
-                        if pos is not None:
-                            sorted_dists[pos] *= boost_factor
-                # 重排序
-                reorder = np.argsort(sorted_dists)
-                sorted_ids = sorted_ids[reorder]
-                sorted_dists = sorted_dists[reorder]
-            
             timings["dual_space_rerank"] = time.time() - t_rerank
         else:
             # 纯 FAISS 余弦距离排序（对照组）
