@@ -1,9 +1,15 @@
 """Upload paper_ files to v2, one at a time"""
-import urllib.request, urllib.error, json, os, sys, glob, time
+import urllib.request, urllib.error, json, os, sys, glob, time, pathlib
 
 sys.stdout.reconfigure(encoding="utf-8")
 base = "http://127.0.0.1:8766"
-raw = r"C:\Users\lc202\.openclaw\workspace\local-kb-v2\data\raw_arxiv"
+# ★ 论文原文目录：优先环境变量 LOCAL_KB_RAW_ARXIV，其次兄弟工程 local-kb-v2，
+#   最后回落到本仓 data/raw_arxiv。（原先写死本机绝对路径，换机器必然失效。）
+REPO = pathlib.Path(__file__).resolve().parent.parent
+raw = os.environ.get("LOCAL_KB_RAW_ARXIV") or str(
+    next((p for p in (REPO.parent / "local-kb-v2" / "data" / "raw_arxiv",
+                      REPO / "data" / "raw_arxiv") if p.is_dir()),
+         REPO / "data" / "raw_arxiv"))
 files = sorted(glob.glob(os.path.join(raw, "paper_*.txt")))
 
 print(f"Uploading {len(files)} papers...")

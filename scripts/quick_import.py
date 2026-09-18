@@ -1,8 +1,9 @@
 """快速导入所有已有文件到 local-kb"""
-import os, sys, time, httpx
+import os, sys, time, pathlib, httpx
 
 SERVER = 'http://127.0.0.1:8766'
-DATA_DIR = r'C:\Users\lc202\.openclaw\workspace\local-kb\data\uploads'
+# ★ 相对本脚本定位仓库根（scripts/ → <repo>），不写死本机路径。
+DATA_DIR = pathlib.Path(__file__).resolve().parent.parent / 'data' / 'uploads'
 
 # 先检查服务
 try:

@@ -3,12 +3,13 @@
 import sys
 import pathlib
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-sys.path.insert(0, r"C:\Users\lc202\.openclaw\workspace\local-kb")
+# ★ 相对本脚本定位仓库根（scripts/ → <repo>），不写死本机路径。
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
 
 from local_kb import KBClient
 
-DEMO_DIR = pathlib.Path(r"C:\Users\lc202\.openclaw\workspace\local-kb\data\demo")
+DEMO_DIR = REPO / "data" / "demo"
 
 kb = KBClient()  # 正式库（local-kb/data）
 print(f"灌库前球体数: {kb.sphere_count}")
