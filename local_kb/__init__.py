@@ -6,7 +6,7 @@ local_kb — 进程内适配包（知微直连入口）
 
 用法（在知微项目中）：
     import sys
-    sys.path.insert(0, r"C:\\Users\\lc202\\.openclaw\\workspace\\local-kb")
+    sys.path.insert(0, "<local-kb 项目根>")   # 与本包同级的那一层
     from local_kb import KBClient
 
     kb = KBClient()          # 冷启动加载 bge-m3（约 1-2s 首次）
@@ -27,8 +27,15 @@ import sys
 
 logger = logging.getLogger(__name__)
 
-# local-kb 根目录（本包所在目录的父级 = local-kb 项目根）
-_KB_ROOT = pathlib.Path(__file__).resolve().parent
+# ★ local-kb **项目根**（= `local_kb/` 包目录的父级）。
+#   本文件位于 `<root>/local_kb/__init__.py`，故取 parents[1]。
+#
+#   ⚠️ 这里原先是 `.parent`（= 包目录本身），于是：
+#     · `sys.path` 插进去的是 `<root>/local_kb` 而不是 `<root>`，
+#       `from core... import` 只能靠调用方**先自己把根加进 sys.path** 才不炸；
+#     · 默认数据目录被算成 `<root>/local_kb/data`（**不存在**），
+#       而真实数据在 `<root>/data` —— 单独 `KBClient()` 时会指向空目录。
+_KB_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(_KB_ROOT) not in sys.path:
     sys.path.insert(0, str(_KB_ROOT))
 

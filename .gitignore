@@ -46,3 +46,18 @@ data/connections.json
 data/benchmark_queries_v1.json
 data/data_pre_restore/
 data/hierarchy/
+
+# ── 模型权重（大文件，绝不入库）──
+# 实测 models/ 目录 544.8 MB，其中 triad_v3_step200_cv0.329.pt 单文件 272 MB ——
+# 远超 GitHub 单文件 100 MB 上限，误 add 会让推送直接被拒。
+# models/*.py 是代码、要入库，只忽略权重。
+models/*.pt
+models/checkpoints/
+*.pt
+
+# ── 个人文档与生成产物（不入公开仓库）──
+docs/personal_model_design_book.md
+docs/memory_space.html
+data/hyperbolic_A_results.json
+data/memory_sync_state.json
+data/ai_analysis_cache.json
