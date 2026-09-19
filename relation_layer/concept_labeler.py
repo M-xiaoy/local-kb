@@ -44,6 +44,31 @@ DOMAIN_TERMS = [
     "运动", "血糖", "膝盖", "身体", "健康", "隐瞒", "没事",
     "睡眠", "饮食", "药物", "锻炼", "心情", "记忆", "复盘",
 ]
+
+#: ★ 2026-09-19：**概念标签不得含动机判断词**。
+#
+#   起因（实测）：`_label_cluster()` 的提示词原本只要求「把具体事件向上抽象」，
+#   没有任何口径约束 —— qwen2.5:7b 于是在 09-01 那批产物里生成了
+#   概念标签 **「健康隐瞒」**，并写进 `data/clusters/concept_labels.json`。
+#   而「隐瞒」是对**当事人动机**的命名：忘了 / 没觉得 / 怕麻烦 / 认知受损，
+#   系统无从知道也无权知道 —— 这条口径是知微自己定的红线
+#   （见 `docs/作品说明_进攻版_1500字_2026-09-13.md`，且 `tests/test_narrative_guard.py`
+#   会扫描对外文案，出现动机词即判失败）。
+#
+#   ⚠️ 光靠改提示词**不够**：LLM 是概率的，提示词只是提高概率，不是保证。
+#      所以这里再落一道**确定性闸门** —— 生成结果里出现禁词，一律丢弃并降级。
+#
+#   ⚠️ 同一个坑在 `cycle_detector` 的**矛盾环描述**上也出现过（描述里写着
+#      "她仍然隐瞒了膝盖疼痛"）。两处的闸门现在是**同一个模块**：
+#      `relation_layer/motive_guard.py`。改口径只需改那一处。
+#
+#   ⚠️ `DOMAIN_TERMS` 里的 `"隐瞒"` **保留**：它服务于「实体→概念映射」的**匹配**，
+#      不是拿来当标签的。降级路径 `_keyword_label()` 会拼出「隐瞒相关」，
+#      由同一道闸门拦下（见 `_keyword_label`）。
+from relation_layer.motive_guard import (          # noqa: E402
+    MOTIVE_WORDS, MOTIVE_SAFE_LABEL, sanitize_label as _sanitize_label_impl,
+)
+
 from retrieval.poincare_search import to_poincare_ball, poincare_distance
 
 logger = logging.getLogger(__name__)
@@ -308,6 +333,9 @@ class ConceptLabeler:
           2. LLM 失败 → 基于簇内样本关键词的简单标签
           3. 仍失败 → 返回 None（run() 会用安全占位，不阻塞）
 
+        ★ 2026-09-19：**三级出口全部过 `_sanitize_label()`**。
+          提示词里写口径是为了提高概率，闸门才是保证 —— LLM 是概率的，提示词不是契约。
+
         Returns:
             概念标签字符串，或 None（彻底失败）
         """
@@ -317,7 +345,11 @@ class ConceptLabeler:
             "要求：\n"
             "1. 标签 4-12 个中文字符，形如『日常活动/运动』『健康状态/身体不适』\n"
             "2. 体现『概念层次』——把具体事件向上抽象，而不是复述细节\n"
-            "3. 只输出标签本身，不要解释、不要引号\n\n"
+            "3. 只输出标签本身，不要解释、不要引号\n"
+            "4. ★ 标签只能描述**可观察到的事实**，**不得对本人的动机、品性或诚信作任何判断**。\n"
+            "   禁止出现：隐瞒、说谎、撒谎、骗人、嘴硬、掩饰、狡辩、故意、存心、不老实。\n"
+            "   正例：『健康状态/自述与记录不一致』（只陈述两句话对不上这个事实）\n"
+            "   反例：『健康隐瞒』（在说本人有意不说 —— 系统无从知道，也无权判断）\n\n"
             "记忆片段：\n" + "\n---\n".join(representative_texts) + "\n\n概念标签："
         )
 
@@ -339,6 +371,10 @@ class ConceptLabeler:
                 # 清洗：去掉引号/换行
                 label = label.strip('"\'“” \n\t').split("\n")[0].strip()
                 if label:
+                    label = self._sanitize_label(label)
+                    if label is None:
+                        logger.warning("概念标签含动机判断词，已丢弃 → 走关键词降级")
+                        break
                     return label
                 if attempt == 0:
                     logger.warning("LLM label empty, retrying once")
@@ -358,6 +394,15 @@ class ConceptLabeler:
         # ── 第 3 级：彻底失败，返回 None ───────
         return None
 
+    @staticmethod
+    def _sanitize_label(label: str) -> Optional[str]:
+        """概念标签的**确定性闸门**：含动机判断词一律不收。
+
+        实现已抽到 `relation_layer/motive_guard.py` —— 矛盾环描述用的是**同一个**闸门，
+        免得同一个坑改一处漏一处（这个坑 09-01 批次一次出现了两处）。
+        """
+        return _sanitize_label_impl(label)
+
     def _keyword_label(self, texts: List[str]) -> Optional[str]:
         """基于簇内样本高频关键词的简单标签（Ollama 不可用时的降级）"""
         joined = "".join(texts)
@@ -365,12 +410,14 @@ class ConceptLabeler:
         if hits:
             # 取出现最多的关键词
             top = max(hits, key=joined.count)
-            return f"{top}相关"
+            # ★ 降级路径同样要过闸门：DOMAIN_TERMS 里含"隐瞒"（供实体→概念匹配用），
+            #   直接拼会造出「隐瞒相关」这种动机判断标签。
+            return self._sanitize_label(f"{top}相关")
         # 无领域词命中，取第一个文本的短前缀
         if texts and texts[0].strip():
             first = texts[0].strip().replace("#", "").replace("\n", " ")[:8]
             if first:
-                return f"{first}..."
+                return self._sanitize_label(f"{first}...")
         return None
 
     # ── 持久化 ──────────────────────────────
@@ -399,7 +446,12 @@ class ConceptLabeler:
 
         data = {
             "version": 2,
-            "labels": {str(k): v for k, v in labels.items()},
+            # ★ 2026-09-19：**写盘前再拦一道**。生成侧已经过闸门，这里再拦的理由是：
+            #   这个文件是知微侧直接读的对外产物（概念面板就渲染它），
+            #   而 `labels` 是调用方传进来的 —— 把"写出去的标签一定不含动机判断词"
+            #   做成结构性质，而不是依赖每个调用方都记得先清洗。
+            "labels": {str(k): (self._sanitize_label(v) or MOTIVE_SAFE_LABEL)
+                       for k, v in labels.items()},
             "terms": terms_map,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "model": self.label_model,

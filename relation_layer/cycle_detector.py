@@ -46,6 +46,13 @@ import networkx as nx
 from config import ollama as cfg_ollama
 from config import paths as cfg_paths
 
+# ★ 2026-09-19：矛盾环描述必须过**动机判断词闸门**。
+#   实测踩过：09-01 那批 qwen2.5:7b 生成的描述写着「她仍然隐瞒了膝盖疼痛的情况」，
+#   而 `/demo` 会把 `description` 直接渲染给评委看 —— 与项目红线
+#   「只陈述自述与记录不一致这一事实，不判断老人为什么没说」正面冲突。
+#   同一个坑在概念标签上也有过，两处共用同一模块，改口径只需改那一处。
+from relation_layer.motive_guard import sanitize_text
+
 logger = logging.getLogger(__name__)
 
 CYCLES_FILE = "cycles_report.json"
@@ -706,7 +713,8 @@ class CycleDetector:
                     resp.raise_for_status()
                     desc = resp.json().get("response", "").strip()
                     if desc:
-                        return desc
+                        # ★ 闸门：描述里不得对当事人动机下判断（逐词改写为事实表述）
+                        return sanitize_text(desc)
                 except Exception:
                     if attempt == 0:
                         continue
@@ -718,7 +726,8 @@ class CycleDetector:
         etype = "矛盾环" if report.cycle_type == "contradiction" else "持续性问题环"
         ents = "、".join(report.entities[:5])
         files = "、".join(report.memories[:5])
-        return f"{etype}: 实体「{ents}」涉及记忆 {files}"
+        # 模板本身中性，仍过闸门（实体/文件名可能带进原话里的词）
+        return sanitize_text(f"{etype}: 实体「{ents}」涉及记忆 {files}")
 
     def _build_description_prompt(self, report, mems) -> str:
         """构造 LLM 描述 prompt"""
@@ -733,6 +742,12 @@ class CycleDetector:
             f"实体: {'、'.join(report.entities)}\n"
             "涉及记忆:\n" + "\n".join(cyc_texts) + "\n\n"
             "请用 1-2 句中文自然语言描述这个关系（说明矛盾点或持续性问题）。\n"
+            "★ 只描述**可观察到的事实**：哪一天说了什么、哪一天的记录显示了什么、"
+            "两者如何不一致。\n"
+            "★ **不得对本人的动机、品性或诚信作任何判断**。\n"
+            "  禁止出现：隐瞒、说谎、撒谎、骗人、嘴硬、掩饰、狡辩、故意、存心、不老实。\n"
+            "  正例：『8月22日自述膝盖没事，但当日记录显示疼痛并减少了运动量』\n"
+            "  反例：『她隐瞒了膝盖疼痛』（在说本人有意不说 —— 系统无从知道，也无权判断）\n"
             "描述："
         )
 
